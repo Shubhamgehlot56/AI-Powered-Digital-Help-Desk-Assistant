@@ -1,0 +1,557 @@
+# from langchain_ollama import OllamaEmbeddings, OllamaLLM
+# from app.database import SessionLocal, get_collection
+# from app.model import Document
+# from app.modules.session.models import Session as SessionModel
+# import re
+# from typing import Dict, List, Optional, Tuple
+
+
+# # =========================
+# # 🔥 MODELS LOAD
+# # =========================
+# embedding = OllamaEmbeddings(model="mxbai-embed-large")
+# llm = OllamaLLM(model="gemma:7b", temperature=0.0)
+# FALLBACK_ANSWER = "I couldn't find that information in the available documents."
+
+
+# # =========================
+# # 🔥 ASK QUESTION (RAG)
+# # =========================
+# def clean_text(text: str) -> str:
+#     text = text.lower()
+#     text = re.sub(r"[^\w\s]", "", text)
+#     return text
+
+
+# def build_search_query(query: str, history: List[Dict[str, str]]) -> str:
+#     query = (query or "").strip()
+#     if not history:
+#         return query
+
+#     # 🔥 ONLY TAKE SAFE USER QUESTIONS
+#     recent_questions = []
+
+#     for item in history[-2:]:
+#         q = item.get("question", "").strip()
+
+#         # ❗ skip empty or weird data
+#         if not q or len(q) < 3:
+#             continue
+
+#         recent_questions.append(q)
+
+#     if not recent_questions:
+#         return query
+
+#     return f"{query}\nRelated previous questions: {' | '.join(recent_questions)}"
+
+
+# def detect_answer_type(query: str) -> str:
+#     q = query.lower()
+
+#     if any(word in q for word in ["in detail", "detailed", "explain", "elaborate"]):
+#         return "detailed"
+
+#     if any(word in q for word in ["short", "brief", "in short", "summary"]):
+#         return "short"
+
+#     return "normal"
+
+
+# def dedupe_results(
+#     documents: List[str],
+#     distances: List[float],
+#     metadatas: List[Optional[Dict]]
+# ) -> List[Tuple[str, float, Dict]]:
+#     seen_hashes = set()
+#     filtered = []
+
+#     for doc, dist, metadata in zip(documents, distances, metadatas):
+#         metadata = metadata or {}
+
+#         if not doc or len(doc.strip()) <= 20:
+#             continue
+
+#         if dist is None or dist >= 1.2:
+#             continue
+
+#         doc_hash = metadata.get("hash") or clean_text(doc)
+#         if doc_hash in seen_hashes:
+#             continue
+
+#         seen_hashes.add(doc_hash)
+#         filtered.append((doc.strip(), dist, metadata))
+
+#     filtered.sort(key=lambda item: item[1])
+#     return filtered
+
+
+# def select_top_results(
+#     results: List[Tuple[str, float, Dict]],
+#     limit: int = 5
+# ) -> List[Tuple[str, float, Dict]]:
+#     return results[:limit]
+
+
+# def get_active_document_source_ids(admin_id: int, metadatas: List[Dict]) -> set[str]:
+#     document_ids = set()
+
+#     for metadata in metadatas:
+#         if metadata.get("source") != "document":
+#             continue
+
+#         source_id = metadata.get("source_id")
+#         if source_id is None:
+#             continue
+
+#         try:
+#             document_ids.add(int(source_id))
+#         except (TypeError, ValueError):
+#             continue
+
+#     if not document_ids:
+#         return set()
+
+#     db = SessionLocal()
+#     try:
+#         rows = db.query(Document.id).filter(
+#             Document.admin_id == admin_id,
+#             Document.id.in_(document_ids),
+#             Document.is_enabled == True
+#         ).all()
+#         return {str(row.id) for row in rows}
+#     finally:
+#         db.close()
+
+
+# def filter_active_results(results, admin_id):
+#     db = SessionLocal()
+
+#     try:
+#         filtered = []
+
+#         for doc, distance, metadata in results:
+#             source = metadata.get("source")
+#             source_id = metadata.get("source_id")
+
+#             # 🔥 DOCUMENT VALIDATION
+#             if source == "document":
+#                 exists = db.query(Document.id).filter(
+#                     Document.id == int(source_id),
+#                     Document.admin_id == admin_id,
+#                     Document.is_enabled == True
+#                 ).first()
+
+#                 if not exists:
+#                     continue
+
+#             # 🔥 MANUAL VALIDATION
+#             if source == "manual":
+#                 exists = db.query(SessionModel.id).filter(
+#                     SessionModel.id == source_id,
+#                     SessionModel.admin_id == admin_id,
+#                     SessionModel.is_enabled == True
+#                 ).first()
+
+#                 if not exists:
+#                     continue
+
+#             filtered.append((doc, distance, metadata))
+
+#         return filtered
+
+#     finally:
+#         db.close()
+
+
+# def format_source_label(index: int, metadata: Dict, distance: Optional[float]) -> str:
+#     parts = [f"Source {index}"]
+
+#     if metadata.get("file_name"):
+#         parts.append(f"file={metadata['file_name']}")
+#     elif metadata.get("source"):
+#         parts.append(f"source={metadata['source']}")
+
+#     if metadata.get("page") is not None:
+#         parts.append(f"page={metadata['page']}")
+
+#     if metadata.get("chunk_index") is not None:
+#         parts.append(f"chunk={metadata['chunk_index']}")
+
+#     if distance is not None:
+#         parts.append(f"distance={distance:.3f}")
+
+#     return " | ".join(parts)
+
+
+# def build_context(results: List[Tuple[str, float, Dict]], max_chars: int = 5000) -> str:
+#     context_parts = []
+#     total_chars = 0
+
+#     for index, (doc, distance, metadata) in enumerate(results, start=1):
+#         block = f"[{format_source_label(index, metadata, distance)}]\n{doc}\n"
+#         if context_parts and total_chars + len(block) > max_chars:
+#             break
+
+#         context_parts.append(block)
+#         total_chars += len(block)
+
+#     return "\n".join(context_parts)
+
+
+# def normalize_answer(answer: str) -> str:
+#     if not answer:
+#         return FALLBACK_ANSWER
+
+#     normalized = answer.strip()
+#     lowered = normalized.lower()
+
+#     unsupported_patterns = [
+#         "i don't know",
+#         "i do not know",
+#         "not enough information",
+#         "insufficient information",
+#         "not available in the context",
+#         "cannot answer from the provided",
+#         "unable to answer from the provided",
+#         "context is insufficient",
+#         "information is not provided",
+#     ]
+
+#     if any(pattern in lowered for pattern in unsupported_patterns):
+#         return FALLBACK_ANSWER
+
+#     return normalized
+
+
+# def build_prompt(query: str, context: str, system_prompt: str, history: List[Dict[str, str]]) -> str:
+#     history_text = ""
+
+#     for h in history[-2:]:   # limit to 2
+#         q = h.get("question", "").strip()
+#         if q and len(q) >= 3:
+#             history_text += f"User: {q}\n"
+
+#     answer_type = detect_answer_type(query)
+
+#     if answer_type == "detailed":
+#         answer_instruction = """
+# - Provide a very detailed explanation
+# - Include all relevant information supported by the context
+
+# """
+#     elif answer_type == "short":
+#         answer_instruction = """
+# - Provide a short and precise answer
+# - Maximum 2-3 lines
+# """
+#     else:
+#         answer_instruction = """
+# - Provide a complete and well-structured answer
+# - Include all important information supported by the context
+
+# """
+
+#     return f"""
+# {system_prompt}
+
+# -----------------------------------
+# -----------------------------------
+# CRITICAL INSTRUCTION:
+# - You MUST follow the system prompt rules strictly
+# - Do NOT override or ignore them
+# - Your answer will be considered WRONG if you add any information not present in the context
+
+# - If the answer is not clearly found in the given information:
+#   → Politely inform the user that the information is not available
+#   → Do NOT mention "context", "documents", or "provided data"
+# - Do NOT start your answer with phrases like:
+#   "According to the context"
+#   "Based on the provided information"
+#   "From the given data"
+
+
+# -----------------------------------
+# Conversation History:
+# {history_text}
+
+# -----------------------------------
+# Context:
+# {context}
+
+# -----------------------------------
+# User Question:
+# {query}
+
+# -----------------------------------
+# Answer Style:
+# {answer_instruction}
+
+# FINAL:
+# - Be clear, structured, and accurate
+# """
+
+# # def build_prompt(query: str, context: str, system_prompt: str, history: List[Dict[str, str]]) -> str:
+# #     history_text = ""
+
+# #     for h in history[-3:]:
+# #         history_text += f"User: {h['question']}\nAssistant: {h['answer']}\n"
+
+# #     return f"""
+# # {system_prompt}
+
+# # -----------------------------------
+# # CRITICAL RULE:
+
+# # - You are NOT allowed to generate new points
+# # - You MUST ONLY extract and rewrite information present in the context
+# # - Every point in the answer MUST be traceable to the context
+# # - If a point is not in the context, DO NOT include it
+
+# # IMPORTANT:
+# # - Do NOT complete lists using your own knowledge
+# # - Do NOT add commonly known facts
+
+# # STRICT OUTPUT RULES:
+
+# # - Include ONLY points explicitly present in the context
+# # - Do NOT introduce new headings or concepts not in context
+# # - Do NOT expand with general knowledge
+# # - If the answer is not clearly available in the context:
+# #   → Politely inform the user that the information cannot be found in the provided data
+# #   → Use natural and varied wording (do NOT repeat the same sentence every time)
+# #   → Do NOT generate or guess an answer
+
+# # -----------------------------------
+# # Conversation History:
+# # {history_text}
+
+# # -----------------------------------
+# # Context:
+# # {context}
+
+# # -----------------------------------
+# # User Question:
+# # {query}
+
+# # -----------------------------------
+# # FINAL ANSWER:
+# # - Extract and present information ONLY from context
+# # - Keep structure clear but DO NOT add extra explanation
+# # """
+
+# def extract_sources(results):
+#     sources = {}
+
+#     for _, _, meta in results:
+#         source_id = meta.get("source_id")
+#         file_name = meta.get("file_name")
+#         page = meta.get("page")
+#         source_type = meta.get("source")
+
+#         if source_id:
+#             if source_id not in sources:
+#                 sources[source_id] = {
+#                     "source_id": source_id,
+#                     "file_name": file_name,
+#                     "pages": set(),
+#                     "is_downloadable": True if source_type == "document" else False
+#                 }
+
+#             if page is not None:
+#                 sources[source_id]["pages"].add(int(page))
+
+#     return [
+#         {
+#             "source_id": src["source_id"],
+#             "file_name": src["file_name"],
+#             "pages": sorted(list(src["pages"])),  # 🔥 sorted for clean output
+#             "is_downloadable": src["is_downloadable"]
+#         }
+#         for src in sources.values()
+#     ]
+
+
+# def get_enabled_source_ids(admin_id: int):
+#     db = SessionLocal()
+#     try:
+#         rows = db.query(Document.id).filter(
+#             Document.admin_id == admin_id,
+#             Document.is_enabled == True
+#         ).all()
+#         return [str(r.id) for r in rows]
+#     finally:
+#         db.close()
+
+
+# def ask_question_from_db(query, system_prompt, history, admin_id):
+#     if not query or len(query.strip()) < 3:
+#         return {
+#             "answer": "Please ask a valid question.",
+#             "sources": []
+#         }
+
+#     try:
+#         search_query = build_search_query(query, history)
+#         query_embedding = embedding.embed_query(search_query)
+#         collection = get_collection(admin_id)
+
+#         if collection.count() == 0:
+#             return {
+#                 "answer": "The information is not available in the provided documents.",
+#                 "sources": []
+#             }
+        
+#         #enabled_ids = get_enabled_source_ids(admin_id)
+
+#         # 🔥 HARD SAFETY (NO DOCUMENT CASE)
+#         # if not enabled_ids:
+#         #     return {
+#         #         "answer": "The information is not available in the provided documents.",
+#         #         "sources": []
+#         #     }
+
+#         # if not enabled_ids:
+#         #     final_prompt = build_prompt(
+#         #         query,
+#         #         context="",
+#         #         system_prompt=system_prompt,
+#         #         history=history
+#         #     )
+
+#         #     try:
+#         #         answer = llm.invoke(final_prompt)
+#         #         answer = answer.strip() if isinstance(answer, str) else str(answer)
+#         #     except Exception as e:
+#         #         return {
+#         #             "answer": "Temporary error, please try again",
+#         #             "sources": []
+#         #         }
+
+#         #     return {
+#         #         "answer": normalize_answer(answer),
+#         #         "sources": []
+#         #     }
+        
+#         where = {
+#             "$and": [
+#                 {"type": "kb"},
+#                 {"admin_id": admin_id}
+#             ]
+#         }
+#         results = collection.query(
+#             query_embeddings=[query_embedding],
+#             n_results=16,
+#             include=["documents", "distances", "metadatas"],
+#             where = where
+#         )
+#     except Exception as e:
+#         print("RAG RETRIEVAL ERROR:", str(e))
+#         return {
+#             "answer": "Temporary error, please try again",
+#             "sources": []
+#         }
+
+#     documents = results.get("documents", [[]])[0]
+#     distances = results.get("distances", [[]])[0]
+#     metadatas = results.get("metadatas", [[]])[0]
+
+#     filtered_results = dedupe_results(documents, distances, metadatas)
+#     filtered_results = filter_active_results(filtered_results, admin_id)
+#     top_results = select_top_results(filtered_results, limit=5)
+
+#     # if not top_results:
+#     #     final_prompt = build_prompt(
+#     #         query,
+#     #         context="",
+#     #         system_prompt=system_prompt,
+#     #         history=history
+#     #     )
+
+#     #     try:
+#     #         answer = llm.invoke(final_prompt)
+#     #         answer = answer.strip() if isinstance(answer, str) else str(answer)
+#     #     except Exception as e:
+#     #         return {
+#     #             "answer": "Temporary error, please try again",
+#     #             "sources": []
+#     #         }
+
+#     #     return {
+#     #         "answer": normalize_answer(answer),
+#     #         "sources": []
+#     #     }
+
+#     if not top_results:
+#         return {
+#             "answer": "The information is not available in the provided documents.",
+#             "sources": []
+#         }
+
+#     context = build_context(top_results)
+
+#     # if not context.strip():
+#     #     final_prompt = build_prompt(
+#     #         query,
+#     #         context="",
+#     #         system_prompt=system_prompt,
+#     #         history=history
+#     #     )
+
+#     #     try:
+#     #         answer = llm.invoke(final_prompt)
+#     #         answer = answer.strip() if isinstance(answer, str) else str(answer)
+#     #     except Exception as e:
+#     #         return {
+#     #             "answer": "Temporary error, please try again",
+#     #             "sources": []
+#     #         }
+
+#     #     return {
+#     #         "answer": normalize_answer(answer),
+#     #         "sources": []
+#     #     }
+
+#     if not context.strip():
+#         return {
+#             "answer": "The information is not available in the provided documents.",
+#             "sources": []
+#         }
+
+#     # 🔥 ADD HERE (just before build_prompt)
+#     safe_history = [
+#         {"question": h.get("question", "")}
+#         for h in history
+#         if h.get("question") and len(h.get("question", "").strip()) >= 3
+#     ]
+
+#     final_prompt = build_prompt(query, context, system_prompt, safe_history)
+
+#     print("Collection count:", collection.count())
+#     print("Documents fetched:", len(documents))
+#     print("Distances:", distances[:5])
+#     print(
+#         "Selected sources:",
+#         [format_source_label(i + 1, meta, dist) for i, (_, dist, meta) in enumerate(top_results)]
+#     )
+
+#     try:
+#         answer = llm.invoke(final_prompt)
+#         answer = answer.strip() if isinstance(answer, str) else str(answer)
+#     except Exception as e:
+#         print("LLM ERROR:", str(e))
+#         return {
+#             "answer": "Temporary error, please try again",
+#             "sources": []
+#         }
+
+#     sources = extract_sources(top_results)
+
+#     #print("Enabled IDs:", enabled_ids)
+#     print("Metadata sample:", metadatas[:2])
+
+   
+#     return {
+#     "answer": normalize_answer(answer),
+#     "sources": sources
+#     }
